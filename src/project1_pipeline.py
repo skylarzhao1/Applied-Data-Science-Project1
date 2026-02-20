@@ -28,6 +28,7 @@ RAW_DIR = DATA_DIR / "raw"
 PROCESSED_DIR = DATA_DIR / "processed"
 REPORTS_DIR = PROJECT_ROOT / "reports"
 FIG_DIR = REPORTS_DIR / "figures"
+TABLE_DIR = REPORTS_DIR / "tables"
 
 
 DISALLOWED_FINANCE_COLS = [
@@ -551,6 +552,189 @@ def _plot_eda(finance_clean: pd.DataFrame, market_wide: pd.DataFrame) -> None:
             plt.savefig(FIG_DIR / "market_dxy_return_vs_tlt_return.png", dpi=150)
             plt.close()
 
+def _export_summary_tables(
+    finance_clean: pd.DataFrame,
+    market_wide: pd.DataFrame,
+    finance_raw: pd.DataFrame | None = None,
+) -> None:
+    """
+    Export compact summary statistics + missing-rate tables to reports/tables/
+    for direct inclusion in Overleaf via \\input{...}.
+    """
+    TABLE_DIR.mkdir(parents=True, exist_ok=True)
+
+    percentiles = [0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99]
+
+    def _describe_table(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+        cols = [c for c in cols if c in df.columns]
+        if not cols:
+            return pd.DataFrame()
+        desc = df[cols].describe(percentiles=percentiles).T
+        # add skew/kurtosis (heavy tails are common in finance)
+        desc["skew"] = df[cols].skew(numeric_only=True)
+        desc["kurtosis"] = df[cols].kurt(numeric_only=True)
+        # keep only common summary-stat columns + richer quantiles
+        keep = ["count", "mean", "std", "min", "1%", "5%", "25%", "50%", "75%", "95%", "99%", "max", "skew", "kurtosis"]
+        desc = desc[[c for c in keep if c in desc.columns]]
+        return desc
+
+    def _grouped_summary(df: pd.DataFrame, group_col: str, value_col: str) -> pd.DataFrame:
+        """
+        Grouped summary for one variable with compact but informative stats:
+        count/mean/std/min/q01/q05/median/q95/q99/max/IQR/skew/kurtosis
+        """
+        if group_col not in df.columns or value_col not in df.columns:
+            return pd.DataFrame()
+        g = df[[group_col, value_col]].dropna().groupby(group_col)[value_col]
+        out = pd.DataFrame(
+            {
+                "count": g.count(),
+                "mean": g.mean(),
+                "std": g.std(),
+                "min": g.min(),
+                "q01": g.quantile(0.01),
+                "q05": g.quantile(0.05),
+                "median": g.quantile(0.50),
+                "q95": g.quantile(0.95),
+                "q99": g.quantile(0.99),
+                "max": g.max(),
+            }
+        )
+        out["IQR"] = out["q95"] - out["q05"]
+        # distribution shape
+        out["skew"] = g.apply(lambda s: s.skew())
+        out["kurtosis"] = g.apply(lambda s: s.kurt())
+        return out
+
+    def _winsor_impact(raw_df: pd.DataFrame, clean_df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+        """
+        Compare key quantiles before vs after winsorization/cleaning.
+        """
+        cols = [c for c in cols if c in raw_df.columns and c in clean_df.columns]
+        if not cols:
+            return pd.DataFrame()
+
+        def _q(df: pd.DataFrame) -> pd.DataFrame:
+            return pd.DataFrame(
+                {
+                    "min": df[cols].min(numeric_only=True),
+                    "p01": df[cols].quantile(0.01, numeric_only=True),
+                    "p99": df[cols].quantile(0.99, numeric_only=True),
+                    "max": df[cols].max(numeric_only=True),
+                }
+            )
+
+        raw_q = _q(raw_df).add_prefix("raw_")
+        clean_q = _q(clean_df).add_prefix("clean_")
+        out = raw_q.join(clean_q, how="outer")
+        return out
+
+    def _missing_table(df: pd.DataFrame, cols: list[str], top_k: int = 20) -> pd.DataFrame:
+        cols = [c for c in cols if c in df.columns]
+        if not cols:
+            return pd.DataFrame()
+        miss = df[cols].isna().mean().sort_values(ascending=False)
+        out = pd.DataFrame({"missing_rate": miss}).head(top_k)
+        return out
+
+    def _save(df: pd.DataFrame, stem: str) -> None:
+        if df is None or df.empty:
+            return
+        csv_path = TABLE_DIR / f"{stem}.csv"
+        tex_path = TABLE_DIR / f"{stem}.tex"
+        df.to_csv(csv_path)
+        # to_latex for Overleaf; keep it simple and readable.
+        # Some pandas installs route to Styler which needs Jinja2; fall back gracefully.
+        try:
+            tex = df.to_latex(
+                index=True,
+                escape=False,
+                float_format=lambda x: f"{x:.4f}",
+                caption=None,
+                label=None,
+            )
+            tex_path.write_text(tex, encoding="utf-8")
+        except Exception as e:  # pragma: no cover
+            _log(f"WARNING: failed to write LaTeX table for {stem}: {e}")
+
+    # Finance: use allowed variables only (same set as focused correlation)
+    finance_cols = [
+        "Open Price",
+        "Close Price",
+        "Daily High",
+        "Daily Low",
+        "Trading Volume",
+        "Forex USD/EUR",
+        "Forex USD/JPY",
+        "GDP Growth (%)",
+        "Inflation Rate (%)",
+        "Unemployment Rate (%)",
+        "Interest Rate (%)",
+        "Consumer Confidence Index",
+        "Government Debt (Billion USD)",
+        "Corporate Profits (Billion USD)",
+        "Crude Oil Price (USD per Barrel)",
+        "Gold Price (USD per Ounce)",
+        "Real Estate Index",
+        "Retail Sales (Billion USD)",
+        "Consumer Spending (Billion USD)",
+    ]
+    _save(_describe_table(finance_clean, finance_cols), "summary_finance_allowed_variables")
+    _save(_missing_table(finance_clean, finance_cols, top_k=20), "missing_finance_allowed_variables_top20")
+
+    # Finance: grouped summary (by Stock Index) for key variables
+    _save(_grouped_summary(finance_clean, "Stock Index", "Close Price"), "summary_finance_close_by_index")
+    _save(_grouped_summary(finance_clean, "Stock Index", "Trading Volume"), "summary_finance_volume_by_index")
+
+    # Finance: winsorization impact (raw vs cleaned) for key columns
+    if finance_raw is not None and not finance_raw.empty:
+        raw = finance_raw.copy()
+        # minimal normalization to make raw quantiles comparable
+        if "Date" in raw.columns:
+            raw["Date"] = pd.to_datetime(raw["Date"], errors="coerce")
+        if "Stock Index" in raw.columns:
+            raw["Stock Index"] = raw["Stock Index"].astype(str).str.strip()
+        for c in raw.columns:
+            if c in ["Date", "Stock Index"]:
+                continue
+            raw[c] = pd.to_numeric(raw[c], errors="coerce")
+
+        win_cols = [c for c in ["Open Price", "Close Price", "Daily High", "Daily Low", "Trading Volume"] if c in finance_clean.columns]
+        _save(_winsor_impact(raw, finance_clean, win_cols), "winsorization_impact_finance_key_cols")
+
+    # Market: key market + engineered + macro features (keep compact)
+    market_cols = [
+        "DX-Y.NYB_Close",
+        "TLT_Close",
+        "^VIX_Close",
+        "^IXIC_Close",
+        "DX-Y.NYB_ret_close_1d",
+        "TLT_ret_close_1d",
+        "^VIX_ret_close_1d",
+        "^IXIC_ret_close_1d",
+        "DX-Y.NYB_vol_21d",
+        "TLT_vol_21d",
+        "^VIX_vol_21d",
+        "^IXIC_vol_21d",
+        "DX-Y.NYB_log_volume",
+        "TLT_log_volume",
+        "^VIX_log_volume",
+        "^IXIC_log_volume",
+        "Forex USD/EUR",
+        "Forex USD/JPY",
+        "GDP Growth (%)",
+        "Inflation Rate (%)",
+        "Unemployment Rate (%)",
+        "Interest Rate (%)",
+        "Consumer Confidence Index",
+        "Government Debt (Millions USD)",
+        "Corporate Profits (Billions USD)",
+        "dow",
+        "month",
+    ]
+    _save(_describe_table(market_wide, market_cols), "summary_market_key_features")
+    _save(_missing_table(market_wide, market_cols, top_k=20), "missing_market_key_features_top20")
+
 
 def _to_wide_market_table(df_long: pd.DataFrame) -> pd.DataFrame:
     """
@@ -575,6 +759,7 @@ def main() -> int:
     os.environ.setdefault("XDG_CACHE_HOME", str(DATA_DIR / ".cache"))
     (DATA_DIR / ".mplconfig").mkdir(parents=True, exist_ok=True)
     (DATA_DIR / ".cache").mkdir(parents=True, exist_ok=True)
+    TABLE_DIR.mkdir(parents=True, exist_ok=True)
 
     # --- Data Acquisition (multi-source) ---
     finance_src = PROJECT_ROOT / "finance_economics_dataset.csv"
@@ -679,6 +864,11 @@ def main() -> int:
     # --- EDA ---
     _log("Generating EDA plots ...")
     _plot_eda(finance_clean=finance_clean, market_wide=final)
+
+    _log("Exporting summary statistics tables (reports/tables) ...")
+    # read raw finance for before/after winsorization comparison
+    finance_raw = pd.read_csv(finance_src)
+    _export_summary_tables(finance_clean=finance_clean, market_wide=final, finance_raw=finance_raw)
 
     _log("Done. Outputs written to data/processed and reports/figures.")
     return 0
