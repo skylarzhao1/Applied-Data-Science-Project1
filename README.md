@@ -46,3 +46,4 @@ Per project notes, the following fields from `finance_economics_dataset.csv` are
 - `Venture Capital Funding (Billion USD)`
 
 Reason: daily frequency is not economically plausible / hard to interpret at daily level.
+
